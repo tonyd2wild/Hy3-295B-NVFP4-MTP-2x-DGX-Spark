@@ -51,7 +51,8 @@ free** on a 128GB GB10 (see bug #4).
 
 ```
 scripts/hy3-launch.sh      # Ray head (node1) + worker (node2) in docker, fabric-pinned NCCL
-scripts/serve-hy3.sh       # the vllm serve command (v1 stable config), run inside the head container
+scripts/serve-hy3.sh       # v1 stable config (chat-only), run inside the head container
+scripts/serve-hy3-tools.sh # same + parser patch + hy_v3 tool/reasoning parsers ON (structured tool calls)
 ```
 
 Key serve flags (see scripts for full):
@@ -71,10 +72,25 @@ vllm serve /models --served-model-name hy3 --port 8600 \
 2. **`--speculative-config: Value method:mtp cannot be converted`** — your JSON got mangled
    by shell quoting (especially through SSH hops). Ship the serve command as a **script file**
    and `docker cp` it into the container; never inline-quote JSON through nested shells.
-3. **`HYV3ReasoningParser could not locate think start/end tokens`** — this quant's tokenizer
-   doesn't carry the think tokens the `hy_v3` reasoning parser expects. Drop
-   `--reasoning-parser hy_v3` (and `--tool-call-parser` if it complains) for bring-up; add back
-   later with official tokenizer files if you need parsed tool-calls.
+3. **`HYV3ReasoningParser could not locate think start/end tokens` → SOLVED (structured tool
+   calls work).** Root cause: this checkpoint's special tokens carry a **`:opensource` suffix**
+   (chat template sets `HYTK=':opensource'`, so the model emits `<think:opensource>`,
+   `<tool_calls:opensource>`, `<tool_call:opensource>`, `<tool_sep:opensource>`,
+   `<arg_key:opensource>`, `<arg_value:opensource>`), but vLLM's `hy_v3` reasoning + tool
+   parsers hardcode the BARE forms. The lookup misses → startup crash with parsers on, and
+   with parsers off you get fake plain-text tool calls in `content`. **Fix:** sed the two
+   parser files to the suffixed tokens (see `scripts/serve-hy3-tools.sh`, which bakes the patch
+   in before `vllm serve`):
+   ```
+   RP=.../vllm/reasoning/hy_v3_reasoning_parser.py
+   TP=.../vllm/tool_parsers/hy_v3_tool_parser.py
+   sed -i 's|"<think>"|"<think:opensource>"|g; s|"</think>"|"</think:opensource>"|g' "$RP"
+   sed -i 's|"<tool_calls>"|"<tool_calls:opensource>"|g; ...(all 9 tool tokens)...' "$TP"
+   ```
+   Then launch with `--tool-call-parser hy_v3 --reasoning-parser hy_v3 --enable-auto-tool-choice`.
+   **Verified:** a weather-function call returns `finish_reason: tool_calls` with a clean
+   `tool_calls` object (`{"city":"Atlanta"}`), not plain text. (Applies to any HYTK-suffixed
+   quant; upstream vLLM should read the suffix from the tokenizer instead of hardcoding.)
 4. **`Free memory on device (111.45/121.69 GiB) less than desired utilization (0.92)`** —
    a GB10 does NOT expose 0.92×121.69 at boot. **Use `--gpu-memory-utilization 0.90`.**
 5. **Serve silently freezes mid-load, no log lines** — if you background the serve from a
@@ -111,6 +127,7 @@ pool); the smaller MXFP4 quant (172GB) buys ~+110K pool tokens if you need it.
 - [x] 2× Spark TP=2 serve, MTP spec-1, 128K ctx — **stable + benched**
 - [x] spec-2 evaluated — rejected on data
 - [x] CUDA-graphs evaluated (both spec configs) — eager wins on vLLM 0.23/sm121, rejected on data
+- [x] tool-call + reasoning parsers working (`:opensource` token patch) — structured tool_calls verified
 - [ ] vllm#47777 router `expert_bias` fp32 patch (quality)
 - [ ] context scaling toward 256K
 - [ ] deeper kernel tuning pass
